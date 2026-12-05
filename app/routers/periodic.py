@@ -1509,8 +1509,39 @@ FCPM_TAG_LIMIT = 10
 FCPM_START = "2026-11-30"
 
 
+# 坑位榜（右侧 RankCard 用）：一行一个 position，没有总量行，没有 app 维度
+FCPM_POSITION_TABLE = "taptap_android_landing_ad_position_flow_cpm_periodic_report"
+FCPM_POSITION_LIMIT = 15
+
+
+def _build_fcpm_positions(period: str, period_key: str) -> list[dict[str, Any]]:
+    """按坑位均值的倒序榜；表还没到位时回空数组，前端自己退回整宽显示。"""
+    try:
+        rows = _query(
+            f"SELECT position, flow_cpm_avg, data_cnt, game_cnt, pcebid_pct "
+            f"FROM {FCPM_POSITION_TABLE} "
+            f"WHERE period_type = '{period}' AND period_key = '{period_key}' "
+            f"ORDER BY flow_cpm_avg DESC LIMIT {FCPM_POSITION_LIMIT}"
+        )
+    except SqlExecutionError as exc:
+        logger.info("FCPM 坑位榜不可用：%s", exc)
+        return []
+    return [
+        {
+            "position": _as_int(row.get("position")),
+            "avg": round(_as_float(row.get("flow_cpm_avg")) or 0, 4),
+            "samples": _as_int(row.get("data_cnt")),
+            "games": _as_int(row.get("game_cnt")),
+            # 该坑位里竞价卡占比：0% 是纯普通广告位，100% 是纯竞价位
+            "pcebidPct": round(_as_float(row.get("pcebid_pct")) or 0, 1),
+        }
+        for row in rows
+    ]
+
+
 def _fcpm_unavailable(reason: str) -> dict[str, Any]:
-    return {"available": False, "coverageStart": FCPM_START, "reason": reason}
+    # positions 恒给空数组：前端按「字段存在但没有内容」退回整宽，不用判字段缺失
+    return {"available": False, "coverageStart": FCPM_START, "reason": reason, "positions": []}
 
 
 def _build_fcpm(
@@ -1630,6 +1661,7 @@ def _build_fcpm(
         "coverageStart": FCPM_START,
         "isPartial": is_partial,
         "kpis": kpis,
+        "positions": _build_fcpm_positions(period, period_key),
         "breakdown": {
             "metric": "flow_cpm_sum",
             # 全部 tag 行的合计（≈ALL 行的 2.99 倍，因为一条广告位挂多个 tag 会被重复计入）。
