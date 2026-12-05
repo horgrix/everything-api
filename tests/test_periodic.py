@@ -1229,6 +1229,19 @@ def test_players_have_no_delta_when_partial(client, monkeypatch):
         periodic._CACHE.clear()
 
 
+@pytest.fixture
+def legacy_fcpm(monkeypatch):
+    """Force the pre-2026-12-05 shape: table without the `category` column.
+
+    Sorting / dist / coverage cases only assert semantics, so pin the structure
+    instead of letting the column probe hit whatever DB the test env points at.
+    """
+    from app.routers import periodic
+
+    monkeypatch.setitem(periodic._COLUMNS, periodic.FCPM_TABLE, {"tag", "period_key"})
+
+
+@pytest.mark.usefixtures("legacy_fcpm")
 def test_fcpm_breakdown_sorts_by_total_and_declares_order_by(monkeypatch):
     """FCPM 分型 Top10 必须按 flow_cpm_sum 倒序：均值只展示，不做排序键。
 
@@ -1273,6 +1286,7 @@ def test_fcpm_breakdown_sorts_by_total_and_declares_order_by(monkeypatch):
     assert breakdown["tagsTotal"] == 150.0
 
 
+@pytest.mark.usefixtures("legacy_fcpm")
 def test_fcpm_daily_points_carry_dist_for_top10_tags(monkeypatch):
     """逐日趋势的 dist：键恒为 Top10 名单，某 tag 当天没数据给 null（线要断开）。
 
@@ -1332,6 +1346,7 @@ def test_fcpm_daily_points_carry_dist_for_top10_tags(monkeypatch):
     assert [point["total"] for point in points] == [8.0, 6.5]
 
 
+@pytest.mark.usefixtures("legacy_fcpm")
 def test_fcpm_coverage_explains_landing_vs_quoted_apps(monkeypatch):
     """落地页在投 76 / 有报价 73 要能被解释：给出两层数、每天报价行比例，并进 KPI 说明。"""
     from app.routers import periodic
@@ -1425,3 +1440,110 @@ def test_fcpm_position_tags_use_tag_total_as_denominator(monkeypatch):
     assert pos10["items"][0]["share"] == pytest.approx(round(81 / 247, 4))
     # 少于 5 个 tag 的坑位不要硬凑
     assert len(items[0]["items"]) == 2 and items[0]["otherSamples"] == 0
+
+
+def _fcpm_category_fixture(monkeypatch):
+    """2026-12-05 新结构：每周期每 tag 两行（ad / pcebid）。"""
+    from app.routers import periodic
+
+    weekly = [
+        # ad / pcebid 各一行 ALL，加起来正好是旧合计行
+        {"category": "ad", "period_key": "2026-49", "tag": "ALL", "flow_cpm_sum": 10382.79,
+         "flow_cpm_avg": 9.71, "data_cnt": 1069, "game_cnt": 17},
+        {"category": "pcebid", "period_key": "2026-49", "tag": "ALL", "flow_cpm_sum": 6158.17,
+         "flow_cpm_avg": 4.41, "data_cnt": 1398, "game_cnt": 65},
+        {"category": "ad", "period_key": "2026-49", "tag": "二次元", "flow_cpm_sum": 4128.7,
+         "flow_cpm_avg": 10.8, "data_cnt": 381, "game_cnt": 4},
+        {"category": "pcebid", "period_key": "2026-49", "tag": "二次元", "flow_cpm_sum": 2170.5,
+         "flow_cpm_avg": 6.1, "data_cnt": 353, "game_cnt": 3},
+    ]
+    daily = [
+        {"category": "ad", "period_key": "2026-12-01", "tag": "ALL",
+         "flow_cpm_sum": 4970.0, "flow_cpm_avg": 15.93, "data_cnt": 312},
+        {"category": "pcebid", "period_key": "2026-12-01", "tag": "ALL",
+         "flow_cpm_sum": 968.0, "flow_cpm_avg": 5.12, "data_cnt": 189},
+    ]
+
+    def fake_query(sql: str):
+        if "taptap_app_android_landing_ad_hourly" in sql:
+            if "GROUP BY day" in sql:
+                return [{"day": "2026-12-01", "row_cnt": 501, "cpm_cnt": 501}]
+            return [{"apps": 76, "quoted": 73}]
+        if "period_type = 'daily'" in sql and "tag = 'ALL'" in sql:
+            return daily
+        if "period_type = 'daily'" in sql:
+            return []
+        return weekly
+
+    monkeypatch.setattr(periodic, "_query", fake_query)
+    monkeypatch.setattr(periodic, "_build_fcpm_positions", lambda period, key: [])
+    monkeypatch.setattr(periodic, "_fcpm_position_tags", lambda period, key, positions: [])
+    monkeypatch.setattr(
+        periodic, "_period_range", lambda period, key: ("2026-12-01", "2026-12-06")
+    )
+    monkeypatch.setitem(periodic._COLUMNS, periodic.FCPM_TABLE, {"category", "tag", "period_key"})
+    return periodic
+
+
+def test_fcpm_uses_category_all_rows_when_present(monkeypatch):
+    """数据侧补出 category='all' 后：只用合计行，game_cnt 仍是原义。"""
+    periodic = _fcpm_category_fixture(monkeypatch)
+
+    def with_all(sql: str):
+        rows = periodic._query(sql)  # 原始 fixture
+        return rows
+
+    fake = periodic._query
+    # 有合计行时：追加一行 all 明细（内容与两类相加一致）
+    def fake_query(sql: str):
+        rows = fake(sql)
+        if "period_type = 'daily'" in sql:
+            return rows
+        return rows + [
+            {"category": "all", "period_key": "2026-49", "tag": "ALL",
+             "flow_cpm_sum": 16540.96, "flow_cpm_avg": 6.7046, "data_cnt": 2467, "game_cnt": 73},
+            {"category": "all", "period_key": "2026-49", "tag": "二次元",
+             "flow_cpm_sum": 6299.2, "flow_cpm_avg": 8.57, "data_cnt": 734, "game_cnt": 6},
+        ]
+
+    monkeypatch.setattr(periodic, "_query", fake_query)
+
+    block = periodic._build_fcpm("weekly", "2026-49", None, False)
+
+    assert block["categoryMode"] == "all"
+    kpis = {item["key"]: item["value"] for item in block["kpis"]}
+    assert kpis["fcpm_sum"] == 16540.96
+    assert kpis["fcpm_samples"] == 2467
+    assert kpis["fcpm_apps"] == 73
+    item = block["breakdown"]["items"][0]
+    assert item["label"] == "二次元" and item["games"] == 6
+
+
+def test_fcpm_sums_categories_when_all_row_missing(monkeypatch):
+    """合计行还没产出时：现场相加，款数不可加 → 走源表去重值，分型 game_cnt 给 null。"""
+    periodic = _fcpm_category_fixture(monkeypatch)
+
+    block = periodic._build_fcpm("weekly", "2026-49", None, False)
+
+    assert block["categoryMode"] == "aggregated"
+    assert block["categories"] == ["ad", "pcebid"]
+    assert "相加" in block["categoryNote"]
+
+    kpis = {item["key"]: item["value"] for item in block["kpis"]}
+    # 10,382.79 + 6,158.17 / 1,069 + 1,398 —— 与旧合计行逐位一致
+    assert kpis["fcpm_sum"] == pytest.approx(16540.96, abs=0.01)
+    assert kpis["fcpm_samples"] == 2467
+    assert kpis["fcpm_avg"] == pytest.approx(16540.96 / 2467, abs=1e-4)
+    # game_cnt 17+65=82 是错的，用源表去重 73
+    assert kpis["fcpm_apps"] == 73
+
+    item = next(i for i in block["breakdown"]["items"] if i["label"] == "二次元")
+    assert item["value"] == pytest.approx(6299.2, abs=0.01)
+    assert item["samples"] == 734
+    assert item["games"] is None            # 不可加，宁缺不要错
+
+    # 逐日不再出现同一天两条线
+    points = block["daily"]["current"]["points"]
+    assert [point["date"] for point in points] == ["2026-12-01"]
+    assert points[0]["total"] == pytest.approx(round((4970.0 + 968.0) / 501, 2))
+    assert points[0]["samples"] == 501

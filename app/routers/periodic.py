@@ -1608,6 +1608,46 @@ def _build_fcpm_positions(period: str, period_key: str) -> list[dict[str, Any]]:
     ]
 
 
+def _fcpm_pick_rows(
+    rows: list[dict[str, Any]], has_category: bool
+) -> tuple[list[dict[str, Any]], str]:
+    """新表结构（category 列）下该用哪几行。返回 (rows, mode)。
+
+    2026-12-05 这张表加了 `category`（`ad` = 普通广告位、`pcebid` = 竞价位），
+    每个周期、每个 tag 都变成两行，以后再补一行 `category='all'` 的合计。
+    不处理就会“每个 tag 取到两行、字典里后者覆盖前者”：数字恰好剩一半，**还不报错**。
+
+    三种状态：
+      legacy      表里没 category 列（旧结构）→ 原样用
+      all         有合计行 → 只用 `category='all'`，这就是数据侧定的正统口径
+      aggregated  有 category 列、但合计行还没产出 → ad / pcebid 现场相加
+                  （flow_cpm_sum 与 data_cnt 可加，均值按 SUM/SUM 重算；
+                   game_cnt 是去重款数、**不可加**，一律置 None 由调用方补）
+    """
+    if not has_category:
+        return rows, "legacy"
+    if any(_as_text(row.get("category")) == "all" for row in rows):
+        return [row for row in rows if _as_text(row.get("category")) == "all"], "all"
+    merged: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in rows:
+        key = (_as_text(row.get("period_key")) or "", _as_text(row.get("tag")) or "")
+        bucket = merged.setdefault(key, {"sum": 0.0, "cnt": 0})
+        bucket["sum"] += _as_float(row.get("flow_cpm_sum")) or 0.0
+        bucket["cnt"] += _as_int(row.get("data_cnt")) or 0
+    return [
+        {
+            "period_key": key[0],
+            "tag": key[1],
+            "flow_cpm_sum": bucket["sum"],
+            "data_cnt": bucket["cnt"],
+            "flow_cpm_avg": round(bucket["sum"] / bucket["cnt"], 4) if bucket["cnt"] else None,
+            # 维度相加后两个数不可加：宁缺不要错，调用方用自己的去重款数（源表）补
+            "game_cnt": None,
+        }
+        for key, bucket in merged.items()
+    ], "aggregated"
+
+
 def _fcpm_unavailable(reason: str) -> dict[str, Any]:
     # positions 恒给空数组：前端按「字段存在但没有内容」退回整宽，不用判字段缺失
     return {
@@ -1693,15 +1733,24 @@ def _build_fcpm(
         也读这张表的 tag 行，名单固定取 breakdown 的 Top10（当期口径），缺数的点给 null
       · 额外再给一层 `coverage`（落地页快照的在投/有报价款数与每天报价行比例），只解释口径差，
         不参与四个 KPI；查不到就整块给 null，页面退回原文案
+      · 取行先过 `_fcpm_pick_rows`：2026-12-05 起表里有 category（ad / pcebid），
+        不处理会“每个 tag 取到两行、后者覆盖前者”→ 数字剩一半且不报错
     """
+    # 新结构：category 列。优先用数据侧的合计行；合计行没产出时现场相加（款数不能加，置 None）
+    has_category = "category" in _columns_of(FCPM_TABLE)
+    cat = ", category" if has_category else ""
     try:
-        rows = _query(
-            f"SELECT period_key, tag, flow_cpm_sum, flow_cpm_avg, data_cnt, game_cnt "
+        raw_rows = _query(
+            f"SELECT period_key, tag, flow_cpm_sum, flow_cpm_avg, data_cnt, game_cnt{cat} "
             f"FROM {FCPM_TABLE} WHERE period_type = '{period}'"
         )
     except SqlExecutionError as exc:
         logger.info("FCPM 报表不可用：%s", exc)
         return _fcpm_unavailable("FCPM 报表不可用（表未就绪或查询失败）")
+    rows, category_mode = _fcpm_pick_rows(raw_rows, has_category)
+    categories = sorted(
+        {_as_text(row.get("category")) for row in raw_rows if _as_text(row.get("category"))}
+    )
 
     all_rows = {row["period_key"]: row for row in rows if _as_text(row.get("tag")) == "ALL"}
     current = all_rows.get(period_key)
@@ -1749,6 +1798,11 @@ def _build_fcpm(
     }
     landing_apps = (coverage or {}).get("landingApps")
     quoted_apps = (coverage or {}).get("quotedApps")
+    # 覆盖游戏：category 维度相加时 game_cnt 不可加（ad 17 + pcebid 65 ≠ 73），
+    # 用源表去重的 quotedApps 补；两者都拿不到才给 null（宁可空，不要错）
+    apps_value = _as_int(current.get("game_cnt"))
+    if apps_value is None and quoted_apps is not None:
+        apps_value = quoted_apps
     apps_note = "去重 app 数"
     if landing_apps:
         apps_note = (
@@ -1760,7 +1814,7 @@ def _build_fcpm(
         kpi("fcpm_sum", "周总 flow_cpm", total, prev_sum, "累计进度量，不是价格量"),
         kpi("fcpm_avg", "周均 flow_cpm", average, prev_avg, "每样本均值（SUM/SUM）"),
         kpi("fcpm_samples", "样本数", samples, None, "有 flow_cpm 的广告位数"),
-        kpi("fcpm_apps", "覆盖游戏", _as_int(current.get("game_cnt")), None, apps_note),
+        kpi("fcpm_apps", "覆盖游戏", apps_value, None, apps_note),
     ]
 
     tag_rows = [
@@ -1806,14 +1860,16 @@ def _build_fcpm(
             return {}
         quoted = ", ".join("'" + tag.replace("'", "''") + "'" for tag in dist_tags)
         try:
-            rows = _query(
-                f"SELECT period_key, tag, flow_cpm_avg, data_cnt FROM {FCPM_TABLE} "
+            raw = _query(
+                f"SELECT period_key, tag, flow_cpm_sum, flow_cpm_avg, data_cnt{cat} "
+                f"FROM {FCPM_TABLE} "
                 f"WHERE period_type = 'daily' AND tag IN ({quoted}) "
                 f"AND period_key >= '{start}' AND period_key <= '{end}'"
             )
         except SqlExecutionError as exc:
             logger.info("FCPM 逐日分型不可用：%s", exc)
             return {}
+        rows, _ = _fcpm_pick_rows(raw, has_category)
         return {
             ((_as_text(row.get("period_key")) or ""), (_as_text(row.get("tag")) or "")): (
                 _as_float(row.get("flow_cpm_avg")),
@@ -1829,14 +1885,17 @@ def _build_fcpm(
             return {"periodKey": None, "points": []}
         start, end = _period_range(period, key)
         try:
-            daily_rows = _query(
-                f"SELECT period_key, flow_cpm_avg, data_cnt FROM {FCPM_TABLE} "
+            raw = _query(
+                f"SELECT period_key, tag, flow_cpm_sum, flow_cpm_avg, data_cnt{cat} "
+                f"FROM {FCPM_TABLE} "
                 f"WHERE period_type = 'daily' AND tag = 'ALL' "
                 f"AND period_key >= '{start}' AND period_key <= '{end}' ORDER BY period_key"
             )
         except SqlExecutionError as exc:
             logger.info("FCPM 逐日不可用：%s", exc)
             return {"periodKey": key, "points": []}
+        daily_rows, _ = _fcpm_pick_rows(raw, has_category)
+        daily_rows.sort(key=lambda row: _as_text(row.get("period_key")) or "")
         by_day = daily_tag_avgs(start, end) if with_dist else {}
 
         def point(row: dict[str, Any]) -> dict[str, Any]:
@@ -1874,6 +1933,18 @@ def _build_fcpm(
         "kpis": kpis,
         "positions": positions,
         "positionTags": position_tags,
+        # 表结构状态：legacy（没 category 列）/ all（用数据侧合计行）/
+        # aggregated（合计行未就绪，现场按维度相加）
+        "categoryMode": category_mode,
+        "categories": categories,
+        "categoryNote": None
+        if category_mode != "aggregated"
+        else (
+            "数据侧尚未产出 category='all' 的合计行，本块为 "
+            + " + ".join(categories)
+            + " 相加：flow_cpm 合计与样本数可加，均值按 SUM/SUM 重算；"
+            "游戏款数是去重数、不可加，取源表去重值；分型的 game_cnt 暂给 null。"
+        ),
         # 口径写在字段里，别让页面自己编一句、也不要靠文档默契：
         # 分母是「该坑位各 tag 的 data_cnt 合计」，一条广告位带最多 3 个 tag，
         # 所以它表达的是题材构成（标签份额），不是样本行占比，也不是游戏款数占比。
