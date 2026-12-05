@@ -1547,3 +1547,55 @@ def test_fcpm_sums_categories_when_all_row_missing(monkeypatch):
     assert [point["date"] for point in points] == ["2026-12-01"]
     assert points[0]["total"] == pytest.approx(round((4970.0 + 968.0) / 501, 2))
     assert points[0]["samples"] == 501
+
+
+def test_fcpm_by_category_gives_ad_and_pcebid_their_own_four_metrics(monkeypatch):
+    """「总 / AD / PCE」三套四项数：ad / pcebid 各读自己的 tag='ALL' 行，不与合计相加。"""
+    periodic = _fcpm_category_fixture(monkeypatch)
+
+    block = periodic._build_fcpm("weekly", "2026-49", None, False)
+
+    groups = {group["key"]: group for group in block["byCategory"]}
+    assert list(groups) == ["ad", "pcebid"]
+    assert groups["ad"]["label"] == "AD" and groups["pcebid"]["label"] == "PCE"
+
+    ad = {item["key"]: item for item in groups["ad"]["kpis"]}
+    assert [item["key"] for item in groups["ad"]["kpis"]] == [
+        "fcpm_sum", "fcpm_avg", "fcpm_samples", "fcpm_apps",
+    ]
+    assert ad["fcpm_sum"]["value"] == 10382.79
+    assert ad["fcpm_avg"]["value"] == pytest.approx(round(10382.79 / 1069, 4))
+    assert ad["fcpm_samples"]["value"] == 1069
+    assert ad["fcpm_apps"]["value"] == 17
+    assert ad["fcpm_sum"]["category"] == "ad"
+
+    pce = {item["key"]: item for item in groups["pcebid"]["kpis"]}
+    assert pce["fcpm_sum"]["value"] == 6158.17
+    assert pce["fcpm_samples"]["value"] == 1398
+    assert pce["fcpm_apps"]["value"] == 65
+
+    # 款数不相加：17 + 65 != 73，三套口径互不换算
+    total_apps = next(k for k in block["kpis"] if k["key"] == "fcpm_apps")["value"]
+    assert total_apps == 73
+
+
+def test_fcpm_by_category_is_empty_for_legacy_tables(monkeypatch):
+    """老结构（没有 category 列）时给空数组，前端整组隐藏即可。"""
+    from app.routers import periodic
+
+    weekly = [
+        {"period_key": "2026-49", "tag": "ALL", "flow_cpm_sum": 16540.96,
+         "flow_cpm_avg": 6.7046, "data_cnt": 2467, "game_cnt": 73},
+    ]
+    monkeypatch.setattr(
+        periodic, "_query", lambda sql: [] if "period_type = 'daily'" in sql else weekly
+    )
+    monkeypatch.setattr(periodic, "_build_fcpm_positions", lambda period, key: [])
+    monkeypatch.setattr(periodic, "_fcpm_position_tags", lambda period, key, positions: [])
+    monkeypatch.setattr(periodic, "_period_range", lambda period, key: ("2026-12-01", "2026-12-06"))
+    monkeypatch.setitem(periodic._COLUMNS, periodic.FCPM_TABLE, {"tag", "period_key"})
+
+    block = periodic._build_fcpm("weekly", "2026-49", None, False)
+
+    assert block["categoryMode"] == "legacy"
+    assert block["byCategory"] == []

@@ -1654,6 +1654,8 @@ def _fcpm_unavailable(reason: str) -> dict[str, Any]:
         "available": False,
         "coverageStart": FCPM_START,
         "reason": reason,
+        "categories": [],
+        "byCategory": [],
         "positions": [],
         "positionTags": [],
         "positionTagsNote": None,
@@ -1817,6 +1819,62 @@ def _build_fcpm(
         kpi("fcpm_apps", "覆盖游戏", apps_value, None, apps_note),
     ]
 
+    # 分维度（AD = 普通广告位、PCE = 竞价位）：数据侧每个周期每个 tag 各存一行，
+    # 这里直接读各自 category 的 tag='ALL' 行，**不与合计行相加** —— 合计的款数是去重值
+    # （ad 17 + pcebid 65 = 82 ≠ 73），四组数各是一套自己口径，互不可换算。
+    cat_all_rows: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in raw_rows:
+        ckey = _as_text(row.get("category"))
+        if not ckey or _as_text(row.get("tag")) != "ALL":
+            continue
+        cat_all_rows[(ckey, _as_text(row.get("period_key")) or "")] = row
+
+    def cat_kpi(ckey: str, key: str, label: str, value, prev_value, note: str) -> dict[str, Any]:
+        item = kpi(key, label, value, prev_value, note)
+        item["category"] = ckey
+        return item
+
+    by_category: list[dict[str, Any]] = []
+    for ckey, clabel in (("ad", "AD"), ("pcebid", "PCE")):
+        # 老结构（无 category 列）和该 category 当期没产出都不出这一组，前端整组隐藏
+        if has_category and ckey not in categories:
+            continue
+        cur = cat_all_rows.get((ckey, period_key))
+        prev_cat = cat_all_rows.get((ckey, prev_period or "")) if prev_period else None
+        if cur is None:
+            continue
+        c_total = _as_float(cur.get("flow_cpm_sum"))
+        c_samples = _as_int(cur.get("data_cnt"))
+        c_avg = round(c_total / c_samples, 4) if c_total and c_samples else None
+        c_prev_sum = None if delta_blocked else _as_float((prev_cat or {}).get("flow_cpm_sum"))
+        c_prev_avg = None
+        if not delta_blocked and prev_cat:
+            p_total = _as_float(prev_cat.get("flow_cpm_sum"))
+            p_samples = _as_int(prev_cat.get("data_cnt"))
+            if p_total is not None and p_samples:
+                c_prev_avg = round(p_total / p_samples, 4)
+        c_prev_apps = None if delta_blocked else _as_int((prev_cat or {}).get("game_cnt"))
+        by_category.append(
+            {
+                "key": ckey,
+                "label": clabel,
+                # 四项数只是该维度自己的 tag='ALL' 行，不含任何跨维度相加
+                "kpis": [
+                    cat_kpi(ckey, "fcpm_sum", "FCPM 合计", c_total, c_prev_sum, "累计进度量，不是价格量"),
+                    cat_kpi(ckey, "fcpm_avg", "FCPM 均值", c_avg, c_prev_avg, "每样本均值（SUM/SUM）"),
+                    cat_kpi(ckey, "fcpm_samples", "样本数量", c_samples, None, "有 flow_cpm 的广告位数"),
+                    cat_kpi(
+                        ckey,
+                        "fcpm_apps",
+                        "游戏款数",
+                        _as_int(cur.get("game_cnt")),
+                        c_prev_apps,
+                        f"{clabel} 口径内的去重 app 数（与合计口径的款数不可相加）",
+                    ),
+                ],
+            }
+        )
+
     tag_rows = [
         row for row in rows
         if row["period_key"] == period_key and _as_text(row.get("tag")) != "ALL"
@@ -1937,6 +1995,9 @@ def _build_fcpm(
         # aggregated（合计行未就绪，现场按维度相加）
         "categoryMode": category_mode,
         "categories": categories,
+        # 「总 / AD / PCE」三套四项数：总在 kpis 里，这里给 ad / pcebid 两套，
+        # 老结构（没 category 列）时是空数组。
+        "byCategory": by_category,
         "categoryNote": None
         if category_mode != "aggregated"
         else (
