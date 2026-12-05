@@ -1511,17 +1511,20 @@ FCPM_START = "2026-11-30"
 
 # 坑位榜（右侧 RankCard 用）：一行一个 position，没有总量行，没有 app 维度
 FCPM_POSITION_TABLE = "taptap_android_landing_ad_position_flow_cpm_periodic_report"
-FCPM_POSITION_LIMIT = 15
 
 
 def _build_fcpm_positions(period: str, period_key: str) -> list[dict[str, Any]]:
-    """按坑位均值的倒序榜；表还没到位时回空数组，前端自己退回整宽显示。"""
+    """坑位榜：按坑位号升序给全量（首页广告位是一维小维度，不截断）。
+
+    不按均值排序：坑位号本身有含义（第 2 位就是首页第一个广告位），
+    排序键交给页面按需处理。表还没到位时回空数组，前端自己退回整宽显示。
+    """
     try:
         rows = _query(
             f"SELECT position, flow_cpm_avg, data_cnt, game_cnt, pcebid_pct "
             f"FROM {FCPM_POSITION_TABLE} "
             f"WHERE period_type = '{period}' AND period_key = '{period_key}' "
-            f"ORDER BY flow_cpm_avg DESC LIMIT {FCPM_POSITION_LIMIT}"
+            f"ORDER BY position"
         )
     except SqlExecutionError as exc:
         logger.info("FCPM 坑位榜不可用：%s", exc)
