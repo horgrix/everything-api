@@ -1556,7 +1556,8 @@ def _build_fcpm(
       · 周总 = SUM(flow_cpm_sum)，`tag='ALL'` 那一行；它是样本值累加，随样本数变化
       · 周均 = SUM(flow_cpm_sum) / SUM(data_cnt)，不能用 AVG(flow_cpm_avg)
       · 分型 = `tag<>'ALL'` 按 flow_cpm_sum 倒序前十；tag 会重复计入，合计不可相加
-      · 逐日 = `period_type='daily' AND tag='ALL'` 的 flow_cpm_avg
+      · 逐日 = `period_type='daily' AND tag='ALL'` 的 flow_cpm_avg；按 tag 的 dist 也读这张表的 tag 行，
+        名单固定取 breakdown 的 Top10（当期口径），缺数的点给 null
     """
     try:
         rows = _query(
@@ -1639,7 +1640,31 @@ def _build_fcpm(
         for row in tag_rows[:FCPM_TAG_LIMIT]
     ]
 
-    def daily_points(key: str | None) -> dict[str, Any]:
+    # 逐日趋势的「按 tag 看」用：只给 breakdown 同一份 Top10 名单，不在前端自己拼
+    dist_tags = [item["key"] for item in items if item["key"]]
+
+    def daily_tag_avgs(start: str, end: str) -> dict[tuple[str, str], float | None]:
+        """(日期, tag) → 当天该 tag 的 flow_cpm_avg。一次查完，缺行就是没数。"""
+        if not dist_tags:
+            return {}
+        quoted = ", ".join("'" + tag.replace("'", "''") + "'" for tag in dist_tags)
+        try:
+            rows = _query(
+                f"SELECT period_key, tag, flow_cpm_avg FROM {FCPM_TABLE} "
+                f"WHERE period_type = 'daily' AND tag IN ({quoted}) "
+                f"AND period_key >= '{start}' AND period_key <= '{end}'"
+            )
+        except SqlExecutionError as exc:
+            logger.info("FCPM 逐日分型不可用：%s", exc)
+            return {}
+        return {
+            ((_as_text(row.get("period_key")) or ""), (_as_text(row.get("tag")) or "")): _as_float(
+                row.get("flow_cpm_avg")
+            )
+            for row in rows
+        }
+
+    def daily_points(key: str | None, with_dist: bool = False) -> dict[str, Any]:
         if not key or key not in all_rows:
             return {"periodKey": None, "points": []}
         start, end = _period_range(period, key)
@@ -1652,16 +1677,23 @@ def _build_fcpm(
         except SqlExecutionError as exc:
             logger.info("FCPM 逐日不可用：%s", exc)
             return {"periodKey": key, "points": []}
-        origin = date.fromisoformat(start)
-        points = [
-            {
-                "day": (date.fromisoformat(_as_text(row.get("period_key")) or start) - origin).days + 1,
-                "date": _as_text(row.get("period_key")),
+        by_day = daily_tag_avgs(start, end) if with_dist else {}
+
+        def point(row: dict[str, Any]) -> dict[str, Any]:
+            day_key = _as_text(row.get("period_key")) or start
+            item = {
+                "day": (date.fromisoformat(day_key) - date.fromisoformat(start)).days + 1,
+                "date": day_key,
                 "total": _as_float(row.get("flow_cpm_avg")),
                 "samples": _as_int(row.get("data_cnt")),
             }
-            for row in daily_rows
-        ]
+            if with_dist:
+                # 键恒等于 Top10 名单：某 tag 当天没数据给 null（线要断开），
+                # 不要让前端自己猜缺的是哪天
+                item["dist"] = {tag: by_day.get((day_key, tag)) for tag in dist_tags}
+            return item
+
+        points = [point(row) for row in daily_rows]
         return {"periodKey": key, "start": start, "end": end, "points": points}
 
     return {
@@ -1686,8 +1718,14 @@ def _build_fcpm(
             "metric": "flow_cpm_avg",
             "aggregate": "avg",
             "unit": "",
-            "current": daily_points(period_key),
-            "previous": daily_points(prev_period) if prev_period else {"periodKey": None, "points": []},
+            # 分型逐日的取值口径与可选清单：distTags 就是 chips 的顺序，dist 的键只会有这几个
+            "distMetric": "flow_cpm_avg",
+            "distTags": dist_tags,
+            "current": daily_points(period_key, with_dist=True),
+            # 上期不出 dist：Top10 名单是本期口径，拿本期的名单去套上期会造出假对照
+            "previous": daily_points(prev_period)
+            if prev_period
+            else {"periodKey": None, "points": []},
         },
     }
 

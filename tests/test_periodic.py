@@ -1271,3 +1271,59 @@ def test_fcpm_breakdown_sorts_by_total_and_declares_order_by(monkeypatch):
     assert [item["label"] for item in breakdown["items"]] == ["大头", "中头", "小众"]
     # 占比分母仍是全部 tag 合计，不受截断影响
     assert breakdown["tagsTotal"] == 150.0
+
+
+def test_fcpm_daily_points_carry_dist_for_top10_tags(monkeypatch):
+    """逐日趋势的 dist：键恒为 Top10 名单，某 tag 当天没数据给 null（线要断开）。
+
+    dist 只挂在 current 上：上期用本期的 Top10 名单套，会造出一条不存在的对照线。
+    """
+    from app.routers import periodic
+
+    def tag_row(tag: str, total: float) -> dict:
+        return {
+            "period_key": "2026-49",
+            "tag": tag,
+            "flow_cpm_sum": total,
+            "flow_cpm_avg": 9.0,
+            "data_cnt": 100,
+            "game_cnt": 3,
+        }
+
+    def fake_query(sql: str):
+        if "tag = 'ALL'" in sql and "period_type = 'daily'" in sql:
+            return [
+                {"period_key": "2026-12-01", "flow_cpm_avg": 8.0, "data_cnt": 189},
+                {"period_key": "2026-12-02", "flow_cpm_avg": 6.5, "data_cnt": 190},
+            ]
+        if "period_type = 'daily'" in sql:
+            # 大头只有 12-01 有数，中头两天都有
+            return [
+                {"period_key": "2026-12-01", "tag": "大头", "flow_cpm_avg": 8.12},
+                {"period_key": "2026-12-01", "tag": "中头", "flow_cpm_avg": 7.9},
+                {"period_key": "2026-12-02", "tag": "中头", "flow_cpm_avg": 7.5},
+            ]
+        return [
+            tag_row("ALL", 100.0),
+            tag_row("中头", 50.0),
+            tag_row("大头", 90.0),
+            tag_row("渣渣", 10.0),
+        ]
+
+    monkeypatch.setattr(periodic, "_query", fake_query)
+    monkeypatch.setattr(periodic, "_build_fcpm_positions", lambda period, key: [])
+    monkeypatch.setattr(periodic, "_period_range", lambda period, key: ("2026-12-01", "2026-12-02"))
+
+    daily = periodic._build_fcpm("weekly", "2026-49", None, False)["daily"]
+
+    # chips 顺序 = Top10 顺序（接口给，前端不自排）
+    assert daily["distTags"] == ["大头", "中头", "渣渣"]
+    assert daily["distMetric"] == "flow_cpm_avg"
+
+    points = daily["current"]["points"]
+    assert [point["date"] for point in points] == ["2026-12-01", "2026-12-02"]
+    assert points[0]["dist"] == {"大头": 8.12, "中头": 7.9, "渣渣": None}
+    # 12-02 没有大头的行 → 显式 null，不是缺键
+    assert points[1]["dist"] == {"大头": None, "中头": 7.5, "渣渣": None}
+    # total 仍是 ALL 行的日均，不受 dist 影响
+    assert [point["total"] for point in points] == [8.0, 6.5]
