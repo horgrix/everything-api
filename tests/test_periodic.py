@@ -1377,3 +1377,51 @@ def test_fcpm_coverage_explains_landing_vs_quoted_apps(monkeypatch):
     # KPI 说明里直接写出 76 → 73，悬停就能回答「为什么和 127 对不上」
     apps_note = next(item for item in block["kpis"] if item["key"] == "fcpm_apps")["note"]
     assert "76" in apps_note and "73" in apps_note and "3" in apps_note
+
+
+def test_fcpm_position_tags_use_tag_total_as_denominator(monkeypatch):
+    """坑位 × tag 堆叠条：分母必须是该坑位所有 tag 行的合计，不是坑位样本数。
+
+    一条广告位最多带 3 个 tag，按坑位样本数（约 118）当分母，Top5 之和会超过 100%。
+    """
+    from app.routers import periodic
+
+    rows = [
+        {"position": 10, "tag": "角色扮演", "data_cnt": 81},
+        {"position": 10, "tag": "国漫", "data_cnt": 43},
+        {"position": 10, "tag": "像素", "data_cnt": 41},
+        {"position": 10, "tag": "二次元", "data_cnt": 36},
+        {"position": 10, "tag": "开放世界", "data_cnt": 35},
+        {"position": 10, "tag": "策略", "data_cnt": 9},
+        {"position": 10, "tag": "3D", "data_cnt": 2},
+        {"position": 2, "tag": "二次元", "data_cnt": 5},
+        {"position": 2, "tag": "策略", "data_cnt": 4},
+    ]
+
+    monkeypatch.setattr(
+        periodic,
+        "_query",
+        lambda sql: rows if periodic.FCPM_POSITION_TAG_TABLE in sql else [],
+    )
+
+    items = periodic._fcpm_position_tags(
+        "weekly", "2026-49", [{"position": 10, "samples": 119}, {"position": 2, "samples": 113}]
+    )
+
+    assert [item["position"] for item in items] == [2, 10]
+    pos10 = items[1]
+    assert pos10["samples"] == 247           # 全部 tag 行合计 = 分母
+    assert pos10["positionSamples"] == 119   # 坑位自己的行数，仅供参考
+    assert [item["tag"] for item in pos10["items"]] == [
+        "角色扮演", "国漫", "像素", "二次元", "开放世界",
+    ]
+    assert pos10["otherSamples"] == 247 - 236
+    # Top5 + 其他 正好 100%（各自四舍五入后允许 1e-3 的显示误差）
+    assert round(sum(item["share"] for item in pos10["items"]), 4) + round(
+        pos10["otherSamples"] / pos10["samples"], 4
+    ) == pytest.approx(1.0, abs=1e-3)
+    # 单项 share 不会超过 100%（用坑位样本数当分母就会超）
+    assert all(item["share"] < 1 for item in pos10["items"])
+    assert pos10["items"][0]["share"] == pytest.approx(round(81 / 247, 4))
+    # 少于 5 个 tag 的坑位不要硬凑
+    assert len(items[0]["items"]) == 2 and items[0]["otherSamples"] == 0

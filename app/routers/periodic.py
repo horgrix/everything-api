@@ -1513,6 +1513,11 @@ FCPM_START = "2026-11-30"
 FCPM_POSITION_TABLE = "taptap_android_landing_ad_position_flow_cpm_periodic_report"
 
 
+# 坑位 × tag 的采样报表（右侧堆叠占比条用）
+FCPM_POSITION_TAG_TABLE = "taptap_android_landing_ad_position_tag_flow_cpm_periodic_report"
+FCPM_POSITION_TAG_LIMIT = 5
+
+
 # 落地页坑位采集快照（不是报表表）：只用来回答「有推广 127 款 vs FCPM 覆盖 73 款」为何不同
 FCPM_LANDING_TABLE = "taptap_app_android_landing_ad_hourly"
 
@@ -1522,7 +1527,7 @@ def _fcpm_landing_coverage(start: str, end: str) -> dict[str, Any] | None:
 
     存在的理由只有一个：owner 会拿「有推广游戏款数（全渠道聚合表）」和 FCPM 的
     「覆盖游戏」对账，两者取数范围不同。给出 76 → 73 两层数，才解释得清
-    「不是漏数，是那 3 款整周没报价、被报表过滤」。
+    「不是漏数，是那 3 款本期至今没报价、被报表过滤」。
 
     读的是采集快照表而不是报表表，所以任何查询失败都返回 None，不影响四个 KPI。
     """
@@ -1568,7 +1573,7 @@ def _fcpm_landing_coverage(start: str, end: str) -> dict[str, Any] | None:
         "note": (
             "landingApps = 首页落地页坑位里出现过的去重 app 数（含没报价的）；"
             "quotedApps = 其中 flow_cpm 有值的款数，也就是报表里的「覆盖游戏」。"
-            "两者之差就是整周没报价、被报表过滤的款数。"
+            "两者之差就是本期至今没报价、被报表过滤的款数（周内还可能补上报价）。"
         ),
         "daily": daily,
     }
@@ -1605,7 +1610,73 @@ def _build_fcpm_positions(period: str, period_key: str) -> list[dict[str, Any]]:
 
 def _fcpm_unavailable(reason: str) -> dict[str, Any]:
     # positions 恒给空数组：前端按「字段存在但没有内容」退回整宽，不用判字段缺失
-    return {"available": False, "coverageStart": FCPM_START, "reason": reason, "positions": []}
+    return {
+        "available": False,
+        "coverageStart": FCPM_START,
+        "reason": reason,
+        "positions": [],
+        "positionTags": [],
+    }
+
+
+def _fcpm_position_tags(
+    period: str, period_key: str, positions: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """坑位 × tag 的采样结构（右侧堆叠占比条用）：每个坑位给 Top5 tag 与其余合计。
+
+    **分母是「该坑位全部 tag 行的 data_cnt 合计」，不是坑位的样本数。**
+    一条广告位同时挂最多 3 个 tag（tag_1..tag_3），各 tag 的计数本来就会重复计入，
+    拿坑位样本数（约 118）当分母会让 Top5 之和超过 100%，条形就成一团糊；
+    用 tag 合计（约 350）做分母则每行加起来正好 100%。为避免误解，两者都给：
+      samples         = Σ 该坑位所有 tag 行的 data_cnt（分母）
+      otherSamples    = samples − Σ Top5
+      positionSamples = 该坑位的行数（来自坑位表，只供参照，不要当分母）
+    表没到位或查询失败时回空数组，前端自己退回 PCE 单条。
+    """
+    try:
+        rows = _query(
+            f"SELECT position, tag, data_cnt FROM {FCPM_POSITION_TAG_TABLE} "
+            f"WHERE period_type = '{period}' AND period_key = '{period_key}'"
+        )
+    except SqlExecutionError as exc:
+        logger.info("FCPM 坑位 tag 表不可用：%s", exc)
+        return []
+    position_samples = {
+        _as_int(item.get("position")): _as_int(item.get("samples")) for item in positions
+    }
+    grouped: dict[int, list[dict[str, Any]]] = {}
+    for row in rows:
+        position = _as_int(row.get("position"))
+        tag = _as_text(row.get("tag"))
+        count = _as_int(row.get("data_cnt")) or 0
+        if position is None or not tag or count <= 0:
+            continue
+        grouped.setdefault(position, []).append({"tag": tag, "samples": count})
+    result: list[dict[str, Any]] = []
+    for position in sorted(grouped):
+        candidates = sorted(
+            grouped[position], key=lambda item: (-item["samples"], item["tag"])
+        )
+        total = sum(item["samples"] for item in candidates)
+        top = candidates[:FCPM_POSITION_TAG_LIMIT]
+        top_sum = sum(item["samples"] for item in top)
+        result.append(
+            {
+                "position": position,
+                "samples": total,
+                "otherSamples": total - top_sum,
+                "positionSamples": position_samples.get(position),
+                "items": [
+                    {
+                        "tag": item["tag"],
+                        "samples": item["samples"],
+                        "share": round(item["samples"] / total, 4) if total else None,
+                    }
+                    for item in top
+                ],
+            }
+        )
+    return result
 
 
 def _build_fcpm(
@@ -1668,6 +1739,8 @@ def _build_fcpm(
         }
 
     # 落地页覆盖度：给「76 款在投 → 73 款有报价」和每天的报价行比例，纯解释用
+    positions = _build_fcpm_positions(period, period_key)
+    position_tags = _fcpm_position_tags(period, period_key, positions)
     cov_start, cov_end = _period_range(period, period_key)
     coverage = _fcpm_landing_coverage(cov_start, cov_end)
     cov_by_day = {
@@ -1679,7 +1752,7 @@ def _build_fcpm(
     if landing_apps:
         apps_note = (
             f"首页落地页坑位在投 {landing_apps} 款，其中 {quoted_apps} 款有 flow_cpm 算进来；"
-            f"差的 {landing_apps - (quoted_apps or 0)} 款整周没报价，被报表过滤"
+            f"差的 {landing_apps - (quoted_apps or 0)} 款本期至今没报价，被报表过滤"
         )
 
     kpis = [
@@ -1798,7 +1871,8 @@ def _build_fcpm(
         "coverageStart": FCPM_START,
         "isPartial": is_partial,
         "kpis": kpis,
-        "positions": _build_fcpm_positions(period, period_key),
+        "positions": positions,
+        "positionTags": position_tags,
         "breakdown": {
             # 消费方按这个键理解 items 的顺序，别在前端重排：排序键在接口，前端只用顺序。
             "orderBy": "flow_cpm_sum_desc",
