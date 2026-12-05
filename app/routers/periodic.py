@@ -1616,6 +1616,7 @@ def _fcpm_unavailable(reason: str) -> dict[str, Any]:
         "reason": reason,
         "positions": [],
         "positionTags": [],
+        "positionTagsNote": None,
     }
 
 
@@ -1873,6 +1874,14 @@ def _build_fcpm(
         "kpis": kpis,
         "positions": positions,
         "positionTags": position_tags,
+        # 口径写在字段里，别让页面自己编一句、也不要靠文档默契：
+        # 分母是「该坑位各 tag 的 data_cnt 合计」，一条广告位带最多 3 个 tag，
+        # 所以它表达的是题材构成（标签份额），不是样本行占比，也不是游戏款数占比。
+        "positionTagsNote": (
+            "每个坑位的条＝该坑位各 tag 的样本数占全部 tag 样本的比例（标签份额）。"
+            "一条广告位带最多 3 个 tag，各 tag 样本会重复计入，所以合计按 tag 算、"
+            "不等于坑位行数（positionSamples），也不代表游戏款数占比。"
+        ),
         "breakdown": {
             # 消费方按这个键理解 items 的顺序，别在前端重排：排序键在接口，前端只用顺序。
             "orderBy": "flow_cpm_sum_desc",
