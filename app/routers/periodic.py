@@ -1501,6 +1501,138 @@ def _load_reserve_ranks(period_type: str, period_key: str) -> dict[str, list[dic
     return {key: items[:RESERVE_RANK_LIMIT] for key, items in ranks.items()}
 
 
+# TapTap FCPM：Android 首页广告 flow_cpm 的周报块。
+# 只报四样：周总 / 周均 / Top10 Tag 分型 / 逐日均值——够画那一块，别的一律不做。
+FCPM_TABLE = "taptap_android_landing_ad_flow_cpm_periodic_report"
+FCPM_TAG_LIMIT = 10
+# flow_cpm 从这一天 15 时才出现：更早的日子不产 daily 行，是「还没有这个字段」，不是缺数
+FCPM_START = "2026-11-30"
+
+
+def _fcpm_unavailable(reason: str) -> dict[str, Any]:
+    return {"available": False, "coverageStart": FCPM_START, "reason": reason}
+
+
+def _build_fcpm(
+    period: str, period_key: str, prev_period: str | None, is_partial: bool
+) -> dict[str, Any]:
+    """06 FCPM 块：四项数全部读报表表，不跨表、不自己算环比以外的量。
+
+    口径（表里就是这么存的，接口不再换算）：
+      · 周总 = SUM(flow_cpm_sum)，`tag='ALL'` 那一行；它是样本值累加，随样本数变化
+      · 周均 = SUM(flow_cpm_sum) / SUM(data_cnt)，不能用 AVG(flow_cpm_avg)
+      · 分型 = `tag<>'ALL'` 按 flow_cpm_sum 倒序前十；tag 会重复计入，合计不可相加
+      · 逐日 = `period_type='daily' AND tag='ALL'` 的 flow_cpm_avg
+    """
+    try:
+        rows = _query(
+            f"SELECT period_key, tag, flow_cpm_sum, data_cnt, game_cnt "
+            f"FROM {FCPM_TABLE} WHERE period_type = '{period}'"
+        )
+    except SqlExecutionError as exc:
+        logger.info("FCPM 报表不可用：%s", exc)
+        return _fcpm_unavailable("FCPM 报表不可用（表未就绪或查询失败）")
+
+    all_rows = {row["period_key"]: row for row in rows if _as_text(row.get("tag")) == "ALL"}
+    current = all_rows.get(period_key)
+    if current is None:
+        # 该期还没算出来：可能是当期没有任何广告曝光，也可能报表还没跑到这一期
+        return _fcpm_unavailable(f"{period_key} 的 FCPM 尚未产出")
+
+    total = _as_float(current.get("flow_cpm_sum"))
+    samples = _as_int(current.get("data_cnt"))
+    average = round(total / samples, 4) if total and samples else None
+    prev_row = all_rows.get(prev_period) if prev_period else None
+    # 本期未结束：环比一律不出（上期值也一并置空，避免消费方自己一除得出假跌幅）
+    delta_blocked = "current_in_progress" if is_partial else None
+    prev_sum = None if delta_blocked else _as_float((prev_row or {}).get("flow_cpm_sum"))
+    prev_avg = None
+    if not delta_blocked and prev_row:
+        prev_total = _as_float(prev_row.get("flow_cpm_sum"))
+        prev_samples = _as_int(prev_row.get("data_cnt"))
+        if prev_total is not None and prev_samples:
+            prev_avg = round(prev_total / prev_samples, 4)
+
+    def kpi(key: str, label: str, value, prev_value, note: str) -> dict[str, Any]:
+        return {
+            "key": key,
+            "line": "fcpm",
+            "label": label,
+            "unit": "",
+            "isInt": False,
+            "value": value,
+            "prevValue": prev_value,
+            "deltaPct": _ratio(value, prev_value),
+            "deltaBlocked": delta_blocked,
+            "hasValue": value is not None,
+            "availablePeriods": sorted(all_rows),
+            "note": note,
+        }
+
+    kpis = [
+        kpi("fcpm_sum", "周总 flow_cpm", total, prev_sum, "累计进度量，不是价格量"),
+        kpi("fcpm_avg", "周均 flow_cpm", average, prev_avg, "每样本均值（SUM/SUM）"),
+        kpi("fcpm_samples", "样本数", samples, None, "有 flow_cpm 的广告位数"),
+        kpi("fcpm_apps", "覆盖游戏", _as_int(current.get("game_cnt")), None, "去重 app 数"),
+    ]
+
+    tag_rows = [
+        row for row in rows
+        if row["period_key"] == period_key and _as_text(row.get("tag")) != "ALL"
+    ]
+    tag_rows.sort(key=lambda row: _as_float(row.get("flow_cpm_sum")) or 0, reverse=True)
+    items = [
+        {
+            "key": _as_text(row.get("tag")),
+            "label": _as_text(row.get("tag")),
+            "value": round(_as_float(row.get("flow_cpm_sum")) or 0, 2),
+            "games": _as_int(row.get("game_cnt")),
+        }
+        for row in tag_rows[:FCPM_TAG_LIMIT]
+    ]
+
+    def daily_points(key: str | None) -> dict[str, Any]:
+        if not key or key not in all_rows:
+            return {"periodKey": None, "points": []}
+        start, end = _period_range(period, key)
+        try:
+            daily_rows = _query(
+                f"SELECT period_key, flow_cpm_avg, data_cnt FROM {FCPM_TABLE} "
+                f"WHERE period_type = 'daily' AND tag = 'ALL' "
+                f"AND period_key >= '{start}' AND period_key <= '{end}' ORDER BY period_key"
+            )
+        except SqlExecutionError as exc:
+            logger.info("FCPM 逐日不可用：%s", exc)
+            return {"periodKey": key, "points": []}
+        origin = date.fromisoformat(start)
+        points = [
+            {
+                "day": (date.fromisoformat(_as_text(row.get("period_key")) or start) - origin).days + 1,
+                "date": _as_text(row.get("period_key")),
+                "total": _as_float(row.get("flow_cpm_avg")),
+                "samples": _as_int(row.get("data_cnt")),
+            }
+            for row in daily_rows
+        ]
+        return {"periodKey": key, "start": start, "end": end, "points": points}
+
+    return {
+        "available": True,
+        "label": "TapTap FCPM",
+        "coverageStart": FCPM_START,
+        "isPartial": is_partial,
+        "kpis": kpis,
+        "breakdown": {"metric": "flow_cpm_sum", "items": items},
+        "daily": {
+            "metric": "flow_cpm_avg",
+            "aggregate": "avg",
+            "unit": "",
+            "current": daily_points(period_key),
+            "previous": daily_points(prev_period) if prev_period else {"periodKey": None, "points": []},
+        },
+    }
+
+
 def _build_reserve(period: str, period_key: str, prev_period: str | None) -> dict[str, Any]:
     """07 预约：本期新增 / 日均 / 分型 / 双榜。
 
@@ -2311,6 +2443,8 @@ def report(
         "players": _build_players(overview, period_key, window, is_partial),
         # 07 预约（2026-11-08 才上线；无覆盖的期回 available=false，不拿 0 充数）
         "reserve": _build_reserve(period, period_key, prev_period),
+        # 06 FCPM：Android 首页广告 flow_cpm（周总 / 周均 / Top10 Tag / 逐日均值）
+        "fcpm": _build_fcpm(period, period_key, prev_period, is_partial),
         # 数据质量标记（缺值、跨表不一致、未归类、异常放量）
         "flags": _build_flags(
             period_key, lines, overview, breakdowns, line_kpis, coverage_notes
