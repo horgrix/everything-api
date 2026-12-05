@@ -1513,6 +1513,67 @@ FCPM_START = "2026-11-30"
 FCPM_POSITION_TABLE = "taptap_android_landing_ad_position_flow_cpm_periodic_report"
 
 
+# 落地页坑位采集快照（不是报表表）：只用来回答「有推广 127 款 vs FCPM 覆盖 73 款」为何不同
+FCPM_LANDING_TABLE = "taptap_app_android_landing_ad_hourly"
+
+
+def _fcpm_landing_coverage(start: str, end: str) -> dict[str, Any] | None:
+    """首页落地页坑位快照的覆盖度：在投款数 / 有 flow_cpm 的款数 / 每天多少行带报价。
+
+    存在的理由只有一个：owner 会拿「有推广游戏款数（全渠道聚合表）」和 FCPM 的
+    「覆盖游戏」对账，两者取数范围不同。给出 76 → 73 两层数，才解释得清
+    「不是漏数，是那 3 款整周没报价、被报表过滤」。
+
+    读的是采集快照表而不是报表表，所以任何查询失败都返回 None，不影响四个 KPI。
+    """
+    window = f"crawled_at >= '{start} 00' AND crawled_at <= '{end} 23'"
+    try:
+        app_rows = _query(
+            f"SELECT COUNT(DISTINCT app_name) AS apps, "
+            f"COUNT(DISTINCT CASE WHEN flow_cpm IS NOT NULL THEN app_name END) AS quoted "
+            f"FROM {FCPM_LANDING_TABLE} WHERE {window}"
+        )
+        day_rows = _query(
+            f"SELECT LEFT(crawled_at, 10) AS day, COUNT(*) AS row_cnt, "
+            f"COUNT(flow_cpm) AS cpm_cnt "
+            f"FROM {FCPM_LANDING_TABLE} WHERE {window} GROUP BY day ORDER BY day"
+        )
+    except SqlExecutionError as exc:
+        logger.info("FCPM 落地页覆盖度不可用：%s", exc)
+        return None
+    landing = _as_int((app_rows[0] if app_rows else {}).get("apps"))
+    quoted = _as_int((app_rows[0] if app_rows else {}).get("quoted"))
+    if not landing:
+        return None
+    daily = [
+        {
+            "date": _as_text(row.get("day")),
+            "rows": _as_int(row.get("row_cnt")),
+            "quotedRows": _as_int(row.get("cpm_cnt")),
+            # 当天的行里有多少比例带 flow_cpm：11-30 是字段上线首日，只有 37.5%
+            "coverage": (
+                round((_as_int(row.get("cpm_cnt")) or 0) / (_as_int(row.get("row_cnt")) or 1), 4)
+                if _as_int(row.get("row_cnt"))
+                else None
+            ),
+        }
+        for row in day_rows
+    ]
+    return {
+        "start": start,
+        "end": end,
+        "landingApps": landing,
+        "quotedApps": quoted,
+        "missingQuote": (landing - quoted) if quoted is not None else None,
+        "note": (
+            "landingApps = 首页落地页坑位里出现过的去重 app 数（含没报价的）；"
+            "quotedApps = 其中 flow_cpm 有值的款数，也就是报表里的「覆盖游戏」。"
+            "两者之差就是整周没报价、被报表过滤的款数。"
+        ),
+        "daily": daily,
+    }
+
+
 def _build_fcpm_positions(period: str, period_key: str) -> list[dict[str, Any]]:
     """坑位榜：按坑位号升序给全量（首页广告位是一维小维度，不截断）。
 
@@ -1556,8 +1617,10 @@ def _build_fcpm(
       · 周总 = SUM(flow_cpm_sum)，`tag='ALL'` 那一行；它是样本值累加，随样本数变化
       · 周均 = SUM(flow_cpm_sum) / SUM(data_cnt)，不能用 AVG(flow_cpm_avg)
       · 分型 = `tag<>'ALL'` 按 flow_cpm_sum 倒序前十；tag 会重复计入，合计不可相加
-      · 逐日 = `period_type='daily' AND tag='ALL'` 的 flow_cpm_avg；按 tag 的 dist 也读这张表的 tag 行，
-        名单固定取 breakdown 的 Top10（当期口径），缺数的点给 null
+      · 逐日 = `period_type='daily' AND tag='ALL'` 的 flow_cpm_avg；按 tag 的 dist
+        也读这张表的 tag 行，名单固定取 breakdown 的 Top10（当期口径），缺数的点给 null
+      · 额外再给一层 `coverage`（落地页快照的在投/有报价款数与每天报价行比例），只解释口径差，
+        不参与四个 KPI；查不到就整块给 null，页面退回原文案
     """
     try:
         rows = _query(
@@ -1604,11 +1667,26 @@ def _build_fcpm(
             "note": note,
         }
 
+    # 落地页覆盖度：给「76 款在投 → 73 款有报价」和每天的报价行比例，纯解释用
+    cov_start, cov_end = _period_range(period, period_key)
+    coverage = _fcpm_landing_coverage(cov_start, cov_end)
+    cov_by_day = {
+        row["date"]: row["coverage"] for row in (coverage or {}).get("daily", [])
+    }
+    landing_apps = (coverage or {}).get("landingApps")
+    quoted_apps = (coverage or {}).get("quotedApps")
+    apps_note = "去重 app 数"
+    if landing_apps:
+        apps_note = (
+            f"首页落地页坑位在投 {landing_apps} 款，其中 {quoted_apps} 款有 flow_cpm 算进来；"
+            f"差的 {landing_apps - (quoted_apps or 0)} 款整周没报价，被报表过滤"
+        )
+
     kpis = [
         kpi("fcpm_sum", "周总 flow_cpm", total, prev_sum, "累计进度量，不是价格量"),
         kpi("fcpm_avg", "周均 flow_cpm", average, prev_avg, "每样本均值（SUM/SUM）"),
         kpi("fcpm_samples", "样本数", samples, None, "有 flow_cpm 的广告位数"),
-        kpi("fcpm_apps", "覆盖游戏", _as_int(current.get("game_cnt")), None, "去重 app 数"),
+        kpi("fcpm_apps", "覆盖游戏", _as_int(current.get("game_cnt")), None, apps_note),
     ]
 
     tag_rows = [
@@ -1670,7 +1748,9 @@ def _build_fcpm(
             for row in rows
         }
 
-    def daily_points(key: str | None, with_dist: bool = False) -> dict[str, Any]:
+    def daily_points(
+        key: str | None, with_dist: bool = False, cov: dict[str, float | None] | None = None
+    ) -> dict[str, Any]:
         if not key or key not in all_rows:
             return {"periodKey": None, "points": []}
         start, end = _period_range(period, key)
@@ -1693,6 +1773,9 @@ def _build_fcpm(
                 "total": _as_float(row.get("flow_cpm_avg")),
                 "samples": _as_int(row.get("data_cnt")),
             }
+            if cov:
+                # 当天的报价行覆盖度：11-30 只有 37.5%，那天的均值天生偏低，不能与后面几天平坐
+                item["cpmCoverage"] = cov.get(day_key)
             if with_dist:
                 # 键恒等于 Top10 名单：某 tag 当天没数据给 null（线要断开），
                 # 不要让前端自己猜缺的是哪天。
@@ -1727,15 +1810,17 @@ def _build_fcpm(
             "tagsTotal": round(sum(_as_float(row.get("flow_cpm_sum")) or 0 for row in tag_rows), 2),
             "items": items,
         },
+        # 落地页在投款数与报价行覆盖度：只用于解释「127 vs 73」，查不到就是 None
+        "coverage": coverage,
         "daily": {
             "metric": "flow_cpm_avg",
             "aggregate": "avg",
             "unit": "",
             # 分型逐日的取值口径与可选清单：distTags 就是 chips 的顺序，
-            # dist 与 distSamples 的键只会有这几个（某一个 tag 当天没数据时值为 null）
+            # dist / distSamples 的键只会有这几个（某个 tag 当天没数据时值为 null）
             "distMetric": "flow_cpm_avg",
             "distTags": dist_tags,
-            "current": daily_points(period_key, with_dist=True),
+            "current": daily_points(period_key, with_dist=True, cov=cov_by_day),
             # 上期不出 dist：Top10 名单是本期口径，拿本期的名单去套上期会造出假对照
             "previous": daily_points(prev_period)
             if prev_period

@@ -1330,3 +1330,50 @@ def test_fcpm_daily_points_carry_dist_for_top10_tags(monkeypatch):
     assert points[1]["distSamples"] == {"大头": None, "中头": 19, "渣渣": None}
     # total 仍是 ALL 行的日均，不受 dist 影响
     assert [point["total"] for point in points] == [8.0, 6.5]
+
+
+def test_fcpm_coverage_explains_landing_vs_quoted_apps(monkeypatch):
+    """落地页在投 76 / 有报价 73 要能被解释：给出两层数、每天报价行比例，并进 KPI 说明。"""
+    from app.routers import periodic
+
+    def tag_row(tag: str) -> dict:
+        return {
+            "period_key": "2026-49",
+            "tag": tag,
+            "flow_cpm_sum": 10.0,
+            "flow_cpm_avg": 9.0,
+            "data_cnt": 5,
+            "game_cnt": 2,
+        }
+
+    def fake_query(sql: str):
+        if "taptap_app_android_landing_ad_hourly" in sql:
+            if "GROUP BY day" in sql:
+                return [
+                    {"day": "2026-11-30", "row_cnt": 501, "cpm_cnt": 188},
+                    {"day": "2026-12-01", "row_cnt": 500, "cpm_cnt": 500},
+                ]
+            return [{"apps": 76, "quoted": 73}]
+        if "tag = 'ALL'" in sql and "period_type = 'daily'" in sql:
+            return [{"period_key": "2026-11-30", "flow_cpm_avg": 5.0, "data_cnt": 188}]
+        if "period_type = 'daily'" in sql:
+            return []
+        return [tag_row("ALL"), tag_row("大头部")]
+
+    monkeypatch.setattr(periodic, "_query", fake_query)
+    monkeypatch.setattr(periodic, "_build_fcpm_positions", lambda period, key: [])
+    monkeypatch.setattr(periodic, "_period_range", lambda period, key: ("2026-11-30", "2026-12-06"))
+
+    block = periodic._build_fcpm("weekly", "2026-49", None, False)
+
+    coverage = block["coverage"]
+    assert coverage["landingApps"] == 76
+    assert coverage["quotedApps"] == 73
+    assert coverage["missingQuote"] == 3
+    # 11-30 是 flow_cpm 上线首日：501 行只有 188 行有值
+    assert [row["coverage"] for row in coverage["daily"]] == [0.3752, 1.0]
+    # 每个点带当天的报价行比例，页面据此标「那天偏低」
+    assert block["daily"]["current"]["points"][0]["cpmCoverage"] == 0.3752
+    # KPI 说明里直接写出 76 → 73，悬停就能回答「为什么和 127 对不上」
+    apps_note = next(item for item in block["kpis"] if item["key"] == "fcpm_apps")["note"]
+    assert "76" in apps_note and "73" in apps_note and "3" in apps_note
