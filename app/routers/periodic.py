@@ -1630,7 +1630,13 @@ def _build_fcpm(
         "coverageStart": FCPM_START,
         "isPartial": is_partial,
         "kpis": kpis,
-        "breakdown": {"metric": "flow_cpm_sum", "items": items},
+        "breakdown": {
+            "metric": "flow_cpm_sum",
+            # 全部 tag 行的合计（≈ALL 行的 2.99 倍，因为一条广告位挂多个 tag 会被重复计入）。
+            # 与 items 同源同一次查询，只是不截前十条；给前端做「占全部 tag 的比例」用。
+            "tagsTotal": round(sum(_as_float(row.get("flow_cpm_sum")) or 0 for row in tag_rows), 2),
+            "items": items,
+        },
         "daily": {
             "metric": "flow_cpm_avg",
             "aggregate": "avg",
