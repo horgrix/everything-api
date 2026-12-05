@@ -1299,9 +1299,9 @@ def test_fcpm_daily_points_carry_dist_for_top10_tags(monkeypatch):
         if "period_type = 'daily'" in sql:
             # 大头只有 12-01 有数，中头两天都有
             return [
-                {"period_key": "2026-12-01", "tag": "大头", "flow_cpm_avg": 8.12},
-                {"period_key": "2026-12-01", "tag": "中头", "flow_cpm_avg": 7.9},
-                {"period_key": "2026-12-02", "tag": "中头", "flow_cpm_avg": 7.5},
+                {"period_key": "2026-12-01", "tag": "大头", "flow_cpm_avg": 8.12, "data_cnt": 33},
+                {"period_key": "2026-12-01", "tag": "中头", "flow_cpm_avg": 7.9, "data_cnt": 21},
+                {"period_key": "2026-12-02", "tag": "中头", "flow_cpm_avg": 7.5, "data_cnt": 19},
             ]
         return [
             tag_row("ALL", 100.0),
@@ -1325,5 +1325,8 @@ def test_fcpm_daily_points_carry_dist_for_top10_tags(monkeypatch):
     assert points[0]["dist"] == {"大头": 8.12, "中头": 7.9, "渣渣": None}
     # 12-02 没有大头的行 → 显式 null，不是缺键
     assert points[1]["dist"] == {"大头": None, "中头": 7.5, "渣渣": None}
+    # 每个 tag 自己的样本数，与 dist 同键；别让前端拿全部口径的 samples 顶替
+    assert points[0]["distSamples"] == {"大头": 33, "中头": 21, "渣渣": None}
+    assert points[1]["distSamples"] == {"大头": None, "中头": 19, "渣渣": None}
     # total 仍是 ALL 行的日均，不受 dist 影响
     assert [point["total"] for point in points] == [8.0, 6.5]

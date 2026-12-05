@@ -1643,14 +1643,19 @@ def _build_fcpm(
     # 逐日趋势的「按 tag 看」用：只给 breakdown 同一份 Top10 名单，不在前端自己拼
     dist_tags = [item["key"] for item in items if item["key"]]
 
-    def daily_tag_avgs(start: str, end: str) -> dict[tuple[str, str], float | None]:
-        """(日期, tag) → 当天该 tag 的 flow_cpm_avg。一次查完，缺行就是没数。"""
+    def daily_tag_avgs(
+        start: str, end: str
+    ) -> dict[tuple[str, str], tuple[float | None, int | None]]:
+        """(日期, tag) → (当天该 tag 的 flow_cpm_avg, 样本数)。一次查完，缺行就是没数。
+
+        均值与样本数必须同源同一行：分开两次查询会让 tooltip 里的两个数不同期。
+        """
         if not dist_tags:
             return {}
         quoted = ", ".join("'" + tag.replace("'", "''") + "'" for tag in dist_tags)
         try:
             rows = _query(
-                f"SELECT period_key, tag, flow_cpm_avg FROM {FCPM_TABLE} "
+                f"SELECT period_key, tag, flow_cpm_avg, data_cnt FROM {FCPM_TABLE} "
                 f"WHERE period_type = 'daily' AND tag IN ({quoted}) "
                 f"AND period_key >= '{start}' AND period_key <= '{end}'"
             )
@@ -1658,8 +1663,9 @@ def _build_fcpm(
             logger.info("FCPM 逐日分型不可用：%s", exc)
             return {}
         return {
-            ((_as_text(row.get("period_key")) or ""), (_as_text(row.get("tag")) or "")): _as_float(
-                row.get("flow_cpm_avg")
+            ((_as_text(row.get("period_key")) or ""), (_as_text(row.get("tag")) or "")): (
+                _as_float(row.get("flow_cpm_avg")),
+                _as_int(row.get("data_cnt")),
             )
             for row in rows
         }
@@ -1689,8 +1695,15 @@ def _build_fcpm(
             }
             if with_dist:
                 # 键恒等于 Top10 名单：某 tag 当天没数据给 null（线要断开），
-                # 不要让前端自己猜缺的是哪天
-                item["dist"] = {tag: by_day.get((day_key, tag)) for tag in dist_tags}
+                # 不要让前端自己猜缺的是哪天。
+                # distSamples 跟着同一行给：只给均值的话，tooltip 只能要么不显示样本、
+                # 要么误用全部口径的 samples（那个 501 不是这个 tag 的）。
+                item["dist"] = {
+                    tag: (by_day.get((day_key, tag)) or (None, None))[0] for tag in dist_tags
+                }
+                item["distSamples"] = {
+                    tag: (by_day.get((day_key, tag)) or (None, None))[1] for tag in dist_tags
+                }
             return item
 
         points = [point(row) for row in daily_rows]
@@ -1718,7 +1731,8 @@ def _build_fcpm(
             "metric": "flow_cpm_avg",
             "aggregate": "avg",
             "unit": "",
-            # 分型逐日的取值口径与可选清单：distTags 就是 chips 的顺序，dist 的键只会有这几个
+            # 分型逐日的取值口径与可选清单：distTags 就是 chips 的顺序，
+            # dist 与 distSamples 的键只会有这几个（某一个 tag 当天没数据时值为 null）
             "distMetric": "flow_cpm_avg",
             "distTags": dist_tags,
             "current": daily_points(period_key, with_dist=True),
