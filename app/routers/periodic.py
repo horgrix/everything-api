@@ -1592,6 +1592,8 @@ def _build_fcpm(
             "value": round(_as_float(row.get("flow_cpm_sum")) or 0, 2),
             # flow_cpm_avg 就是该 tag 行的 sum/data_cnt，表里现成存的，不让前端除以款数
             "avg": round(_as_float(row.get("flow_cpm_avg")) or 0, 4),
+            # 样本数 = 该 tag 行有 flow_cpm 的广告位数；前端要显示它，别用 value/avg 反推
+            "samples": _as_int(row.get("data_cnt")),
             "games": _as_int(row.get("game_cnt")),
         }
         for row in tag_rows[:FCPM_TAG_LIMIT]
