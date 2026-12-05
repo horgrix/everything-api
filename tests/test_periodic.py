@@ -1227,3 +1227,47 @@ def test_players_have_no_delta_when_partial(client, monkeypatch):
         assert item["downloadTrend"]                 # 迷你趋势保留
     finally:
         periodic._CACHE.clear()
+
+
+def test_fcpm_breakdown_sorts_by_total_and_declares_order_by(monkeypatch):
+    """FCPM 分型 Top10 必须按 flow_cpm_sum 倒序：均值只展示，不做排序键。
+
+    反向的坑很具体：按均值排时「一款游戏、样本几十」的长尾 tag（如国漫 14.06）
+    会挤掉真正占量最大的 tag，前端条长按总值画，Top10 就成了假 Top10。
+    """
+    from app.routers import periodic
+
+    def row(tag: str, total: float, avg: float, samples: int) -> dict:
+        return {
+            "period_key": "2026-49",
+            "tag": tag,
+            "flow_cpm_sum": total,
+            "flow_cpm_avg": avg,
+            "data_cnt": samples,
+            "game_cnt": 3,
+        }
+
+    rows = [
+        row("ALL", 100.0, 5.0, 20),
+        # 故意逆序给，验证是接口自己排，不靠 SQL 或前端
+        row("小众", 10.0, 20.0, 1),
+        row("中头", 50.0, 9.0, 6),
+        row("大头", 90.0, 3.0, 30),
+    ]
+
+    def fake_query(sql: str):
+        # 逐日/坑位榜不在本用例范围，返回空即可
+        return [] if "period_type = 'daily'" in sql else rows
+
+    monkeypatch.setattr(periodic, "_query", fake_query)
+    monkeypatch.setattr(periodic, "_build_fcpm_positions", lambda period, key: [])
+
+    breakdown = periodic._build_fcpm("weekly", "2026-49", None, False)["breakdown"]
+
+    # 排序键写进接口，前端只跟顺序、不重排
+    assert breakdown["orderBy"] == "flow_cpm_sum_desc"
+    assert breakdown["limit"] == periodic.FCPM_TAG_LIMIT
+    assert breakdown["tagCount"] == 3
+    assert [item["label"] for item in breakdown["items"]] == ["大头", "中头", "小众"]
+    # 占比分母仍是全部 tag 合计，不受截断影响
+    assert breakdown["tagsTotal"] == 150.0

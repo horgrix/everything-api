@@ -1614,9 +1614,15 @@ def _build_fcpm(
         row for row in rows
         if row["period_key"] == period_key and _as_text(row.get("tag")) != "ALL"
     ]
-    # 按均值排序（总流量会跟着样本量走，没有横比意义）；均值为空时退回总流量
+    # 按总值倒序（前端图按总量画条：总量大 = 条长，Top10 必须是真 Top10；均值排序会把
+    # 小样本高均值的长尾抬进来，占位最重的 tag 反而被挤出）。均值只作同序夹带展示，不做排序键。
+    # 同值时用均值、再按 tag 名定序，保证同一份数据每次返回顺序一致。
     tag_rows.sort(
-        key=lambda row: _as_float(row.get("flow_cpm_avg")) or _as_float(row.get("flow_cpm_sum")) or 0,
+        key=lambda row: (
+            _as_float(row.get("flow_cpm_sum")) or 0,
+            _as_float(row.get("flow_cpm_avg")) or 0,
+            _as_text(row.get("tag")) or "",
+        ),
         reverse=True,
     )
     items = [
@@ -1666,6 +1672,10 @@ def _build_fcpm(
         "kpis": kpis,
         "positions": _build_fcpm_positions(period, period_key),
         "breakdown": {
+            # 消费方按这个键理解 items 的顺序，别在前端重排：排序键在接口，前端只用顺序。
+            "orderBy": "flow_cpm_sum_desc",
+            "limit": FCPM_TAG_LIMIT,
+            "tagCount": len(tag_rows),
             "metric": "flow_cpm_sum",
             # 全部 tag 行的合计（≈ALL 行的 2.99 倍，因为一条广告位挂多个 tag 会被重复计入）。
             # 与 items 同源同一次查询，只是不截前十条；给前端做「占全部 tag 的比例」用。
