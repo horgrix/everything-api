@@ -1526,7 +1526,7 @@ def _build_fcpm(
     """
     try:
         rows = _query(
-            f"SELECT period_key, tag, flow_cpm_sum, data_cnt, game_cnt "
+            f"SELECT period_key, tag, flow_cpm_sum, flow_cpm_avg, data_cnt, game_cnt "
             f"FROM {FCPM_TABLE} WHERE period_type = '{period}'"
         )
     except SqlExecutionError as exc:
@@ -1580,12 +1580,18 @@ def _build_fcpm(
         row for row in rows
         if row["period_key"] == period_key and _as_text(row.get("tag")) != "ALL"
     ]
-    tag_rows.sort(key=lambda row: _as_float(row.get("flow_cpm_sum")) or 0, reverse=True)
+    # 按均值排序（总流量会跟着样本量走，没有横比意义）；均值为空时退回总流量
+    tag_rows.sort(
+        key=lambda row: _as_float(row.get("flow_cpm_avg")) or _as_float(row.get("flow_cpm_sum")) or 0,
+        reverse=True,
+    )
     items = [
         {
             "key": _as_text(row.get("tag")),
             "label": _as_text(row.get("tag")),
             "value": round(_as_float(row.get("flow_cpm_sum")) or 0, 2),
+            # flow_cpm_avg 就是该 tag 行的 sum/data_cnt，表里现成存的，不让前端除以款数
+            "avg": round(_as_float(row.get("flow_cpm_avg")) or 0, 4),
             "games": _as_int(row.get("game_cnt")),
         }
         for row in tag_rows[:FCPM_TAG_LIMIT]
