@@ -1502,9 +1502,10 @@ def _load_reserve_ranks(period_type: str, period_key: str) -> dict[str, list[dic
 
 
 # TapTap FCPM：Android 首页广告 flow_cpm 的周报块。
-# 只报四样：周总 / 周均 / Top10 Tag 分型 / 逐日均值——够画那一块，别的一律不做。
+# 只报四样：周总 / 周均 / Top12 Tag 分型 / 逐日均值——够画那一块，别的一律不做。
 FCPM_TABLE = "taptap_android_landing_ad_flow_cpm_periodic_report"
-FCPM_TAG_LIMIT = 10
+# 页面要求 Top 12（2026-12-06 从 10 提到 12）：分型拆解与逐日 tag 筹码共用这一份名单
+FCPM_TAG_LIMIT = 12
 # flow_cpm 从这一天 15 时才出现：更早的日子不产 daily 行，是「还没有这个字段」，不是缺数
 FCPM_START = "2026-11-30"
 
@@ -1730,9 +1731,9 @@ def _build_fcpm(
     口径（表里就是这么存的，接口不再换算）：
       · 周总 = SUM(flow_cpm_sum)，`tag='ALL'` 那一行；它是样本值累加，随样本数变化
       · 周均 = SUM(flow_cpm_sum) / SUM(data_cnt)，不能用 AVG(flow_cpm_avg)
-      · 分型 = `tag<>'ALL'` 按 flow_cpm_sum 倒序前十；tag 会重复计入，合计不可相加
+      · 分型 = `tag<>'ALL'` 按 flow_cpm_sum 倒序前 12；tag 会重复计入，合计不可相加
       · 逐日 = `period_type='daily' AND tag='ALL'` 的 flow_cpm_avg；按 tag 的 dist
-        也读这张表的 tag 行，名单固定取 breakdown 的 Top10（当期口径），缺数的点给 null
+        也读这张表的 tag 行，名单固定取 breakdown 的 Top12（当期口径），缺数的点给 null
       · 额外再给一层 `coverage`（落地页快照的在投/有报价款数与每天报价行比例），只解释口径差，
         不参与四个 KPI；查不到就整块给 null，页面退回原文案
       · 取行先过 `_fcpm_pick_rows`：2026-12-05 起表里有 category（ad / pcebid），
@@ -1879,7 +1880,7 @@ def _build_fcpm(
         row for row in rows
         if row["period_key"] == period_key and _as_text(row.get("tag")) != "ALL"
     ]
-    # 按总值倒序（前端图按总量画条：总量大 = 条长，Top10 必须是真 Top10；均值排序会把
+    # 按总值倒序（前端图按总量画条：总量大 = 条长，Top12 必须是真 Top12；均值排序会把
     # 小样本高均值的长尾抬进来，占位最重的 tag 反而被挤出）。均值只作同序夹带展示，不做排序键。
     # 同值时用均值、再按 tag 名定序，保证同一份数据每次返回顺序一致。
     tag_rows.sort(
@@ -1904,7 +1905,7 @@ def _build_fcpm(
         for row in tag_rows[:FCPM_TAG_LIMIT]
     ]
 
-    # 逐日趋势的「按 tag 看」用：只给 breakdown 同一份 Top10 名单，不在前端自己拼
+    # 逐日趋势的「按 tag 看」用：只给 breakdown 同一份 Top12 名单，不在前端自己拼
     dist_tags = [item["key"] for item in items if item["key"]]
 
     def daily_tag_avgs(
@@ -1968,7 +1969,7 @@ def _build_fcpm(
                 # 当天的报价行覆盖度：11-30 只有 37.5%，那天的均值天生偏低，不能与后面几天平坐
                 item["cpmCoverage"] = cov.get(day_key)
             if with_dist:
-                # 键恒等于 Top10 名单：某 tag 当天没数据给 null（线要断开），
+                # 键恒等于 Top12 名单：某 tag 当天没数据给 null（线要断开），
                 # 不要让前端自己猜缺的是哪天。
                 # distSamples 跟着同一行给：只给均值的话，tooltip 只能要么不显示样本、
                 # 要么误用全部口径的 samples（那个 501 不是这个 tag 的）。
@@ -2021,7 +2022,7 @@ def _build_fcpm(
             "tagCount": len(tag_rows),
             "metric": "flow_cpm_sum",
             # 全部 tag 行的合计（≈ALL 行的 2.99 倍，因为一条广告位挂多个 tag 会被重复计入）。
-            # 与 items 同源同一次查询，只是不截前十条；给前端做「占全部 tag 的比例」用。
+            # 与 items 同源同一次查询，只是不截前 12条；给前端做「占全部 tag 的比例」用。
             "tagsTotal": round(sum(_as_float(row.get("flow_cpm_sum")) or 0 for row in tag_rows), 2),
             "items": items,
         },
@@ -2036,7 +2037,7 @@ def _build_fcpm(
             "distMetric": "flow_cpm_avg",
             "distTags": dist_tags,
             "current": daily_points(period_key, with_dist=True, cov=cov_by_day),
-            # 上期不出 dist：Top10 名单是本期口径，拿本期的名单去套上期会造出假对照
+            # 上期不出 dist：Top12 名单是本期口径，拿本期的名单去套上期会造出假对照
             "previous": daily_points(prev_period)
             if prev_period
             else {"periodKey": None, "points": []},
@@ -2854,7 +2855,7 @@ def report(
         "players": _build_players(overview, period_key, window, is_partial),
         # 07 预约（2026-11-08 才上线；无覆盖的期回 available=false，不拿 0 充数）
         "reserve": _build_reserve(period, period_key, prev_period),
-        # 06 FCPM：Android 首页广告 flow_cpm（周总 / 周均 / Top10 Tag / 逐日均值）
+        # 06 FCPM：Android 首页广告 flow_cpm（周总 / 周均 / Top12 Tag / 逐日均值）
         "fcpm": _build_fcpm(period, period_key, prev_period, is_partial),
         # 数据质量标记（缺值、跨表不一致、未归类、异常放量）
         "flags": _build_flags(
